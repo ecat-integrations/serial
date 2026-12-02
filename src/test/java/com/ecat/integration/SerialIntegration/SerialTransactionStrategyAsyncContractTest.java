@@ -65,12 +65,9 @@ public class SerialTransactionStrategyAsyncContractTest {
     }
 
     /** 等待标记任务执行，返回其相对起始时刻的延迟（毫秒）；超时未跑返回 -1。 */
-    private static long awaitMarkerDelayMs(AtomicLong markerRunAt, long t0Nano, long waitSec) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(waitSec);
-        while (markerRunAt.get() == 0 && System.nanoTime() < deadline) {
-            Thread.sleep(10);
-        }
-        if (markerRunAt.get() == 0) {
+    private static long awaitMarkerDelayMs(AtomicLong markerRunAt, long t0Nano, long waitSec) {
+        if (!Await.awaitCondition("标记任务执行", () -> markerRunAt.get() != 0,
+                TimeUnit.SECONDS.toMillis(waitSec))) {
             return -1;
         }
         return TimeUnit.NANOSECONDS.toMillis(markerRunAt.get() - t0Nano);

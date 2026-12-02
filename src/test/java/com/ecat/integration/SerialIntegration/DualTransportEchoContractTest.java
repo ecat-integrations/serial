@@ -1,5 +1,6 @@
 package com.ecat.integration.SerialIntegration;
 
+import static com.ecat.integration.SerialIntegration.Await.awaitTrue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -16,7 +17,6 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
 
 import org.junit.After;
 import org.junit.Assume;
@@ -244,19 +244,4 @@ public class DualTransportEchoContractTest {
         awaitTrue("PTY link 就绪", () -> ptyA.exists() && ptyB.exists(), 5000);
     }
 
-    /** 条件有界等待（5ms 步进轮询，超时 fail）。 */
-    private static void awaitTrue(String what, BooleanSupplier condition, long timeoutMs) {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        while (!condition.getAsBoolean()) {
-            if (System.nanoTime() >= deadline) {
-                fail("condition not met within " + timeoutMs + "ms: " + what);
-            }
-            try {
-                Thread.sleep(5);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                fail("interrupted while awaiting: " + what);
-            }
-        }
-    }
 }

@@ -1,5 +1,7 @@
 package com.ecat.integration.SerialIntegration;
 
+import static com.ecat.integration.SerialIntegration.Await.awaitQuiet;
+import static com.ecat.integration.SerialIntegration.Await.awaitTrue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -16,7 +18,6 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BooleanSupplier;
 
 import org.junit.After;
 import org.junit.Before;
@@ -90,41 +91,6 @@ public class TcpTransportContractTest {
 
     private ReadSink collectingSink(LinkedBlockingQueue<byte[]> queue) {
         return (buf, len) -> queue.add(len == buf.length ? buf : Arrays.copyOf(buf, len));
-    }
-
-    /** 条件有界等待（5ms 步进轮询，超时 fail）。 */
-    private static void awaitTrue(String what, BooleanSupplier condition, long timeoutMs) {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-        while (!condition.getAsBoolean()) {
-            if (System.nanoTime() >= deadline) {
-                fail("condition not met within " + timeoutMs + "ms: " + what);
-            }
-            try {
-                Thread.sleep(5);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                fail("interrupted while awaiting: " + what);
-            }
-        }
-    }
-
-    /**
-     * 安静窗断言：窗内 condition 任何一次为真即 fail（反证「无后台动作」的唯一确定性形态
-     * ——窗长须覆盖被证机制的重试节拍），窗满静默即过。
-     */
-    private static void awaitQuiet(String what, BooleanSupplier violation, long quietWindowMs) {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(quietWindowMs);
-        while (System.nanoTime() < deadline) {
-            if (violation.getAsBoolean()) {
-                fail("violation observed within quiet window: " + what);
-            }
-            try {
-                Thread.sleep(5);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                fail("interrupted during quiet window: " + what);
-            }
-        }
     }
 
     /** 服务端收一线连接（后台 acceptor 承载，此调用=等待下一线到达，2s 界）。 */
@@ -495,12 +461,15 @@ public class TcpTransportContractTest {
                 assertTrue("失败收场后显式 reopen 成功", failing.open());
                 Socket peer = reviver.take(2000);
                 opened.add(peer);
+                // 顺序强约束：必须先 startReading（投递门开）再让对端写——产品按设计丢弃
+                // open→startReading 窗口内到达的字节（TcpTransport「投递门」RX 清洗语义），
+                // 先写后挂 sink 时字节落在投递门前被丢弃是正确行为，非缺陷
+                LinkedBlockingQueue<byte[]> sinkQueue = new LinkedBlockingQueue<>();
+                failing.startReading(collectingSink(sinkQueue));
                 byte[] payload = "AFTER-FAIL".getBytes("UTF-8");
                 OutputStream out = peer.getOutputStream();
                 out.write(payload);
                 out.flush();
-                LinkedBlockingQueue<byte[]> sinkQueue = new LinkedBlockingQueue<>();
-                failing.startReading(collectingSink(sinkQueue));
                 awaitTrue("bytes reach sink after reopen", () -> totalQueued(sinkQueue) >= payload.length, 2000);
                 assertDeliveredEquals(sinkQueue, payload, "失败后重开收数");
             } finally {

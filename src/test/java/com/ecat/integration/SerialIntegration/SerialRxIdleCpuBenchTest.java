@@ -1,5 +1,6 @@
 package com.ecat.integration.SerialIntegration;
 
+import static com.ecat.integration.SerialIntegration.Await.awaitTrue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -79,12 +80,8 @@ public class SerialRxIdleCpuBenchTest {
                         "pty,raw,echo=0,link=" + ptyB.getAbsolutePath())
                         .redirectErrorStream(true).start());
             }
-            long linkDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             for (File ptyA : ptyLinks) {
-                while (!ptyA.exists()) {
-                    assertTrue("PTY link 未在预算内就绪", System.nanoTime() < linkDeadline);
-                    Thread.sleep(10);
-                }
+                awaitTrue("PTY link 未在预算内就绪: " + ptyA, ptyA::exists, 5000);
             }
             for (File ptyA : ptyLinks) {
                 SerialSourcePort port = new SerialSourcePort(
@@ -100,7 +97,9 @@ public class SerialRxIdleCpuBenchTest {
             // 60 秒空闲采样：全部 serial-rx-* 线程 CPU 时间总和（ThreadMXBean）
             ThreadMXBean threads = ManagementFactory.getThreadMXBean();
             long cpuBefore = rxThreadCpuNanos(threads);
-            Thread.sleep(TimeUnit.SECONDS.toMillis(IDLE_SAMPLE_SECONDS));
+            // 采样窗是契约本体（N 秒空闲 CPU 预算的墙钟量），非同步手段
+            Await.realTimeWindow("空闲 CPU 采样窗 " + IDLE_SAMPLE_SECONDS + "s",
+                    TimeUnit.SECONDS.toMillis(IDLE_SAMPLE_SECONDS));
             long aliveAfter = countRxThreads();
             long cpuNanos = rxThreadCpuNanos(threads) - cpuBefore;
             assertEquals("全部读线程必须存活（零死亡零重启）", PORT_COUNT, aliveAfter);
@@ -122,13 +121,9 @@ public class SerialRxIdleCpuBenchTest {
     }
 
     /** 等全部读线程就位（线程名计数，5s 有界）。 */
-    private static void awaitRxThreadsUp(int expected) throws InterruptedException {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (countRxThreads() < expected) {
-            if (System.nanoTime() >= deadline) {
-                fail("读线程未在预算内全部就位: " + countRxThreads() + "/" + expected);
-            }
-            Thread.sleep(10);
+    private static void awaitRxThreadsUp(int expected) {
+        if (!Await.awaitCondition("读线程全部就位", () -> countRxThreads() >= expected, 5000)) {
+            fail("读线程未在预算内全部就位: " + countRxThreads() + "/" + expected);
         }
     }
 

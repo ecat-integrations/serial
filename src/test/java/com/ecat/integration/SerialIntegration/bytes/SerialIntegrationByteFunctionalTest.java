@@ -160,11 +160,8 @@ public class SerialIntegrationByteFunctionalTest {
         ByteResponseHandlingContext<String> context = new ByteResponseHandlingContext<>("test");
         strategy.handleResponse(context); // CompletableFuture<Boolean> result
 
-        // 等待足够长的时间让超时发生
-        Thread.sleep(100);
-
-        // 验证轮询确实发生了
-        verify(mockSerialSource, atLeastOnce()).asyncReadDataBytes();
+        // 验证轮询确实发生了：timeout() 条件验证（等事件已发生，非固定 sleep 猜时长）
+        verify(mockSerialSource, timeout(2000).atLeastOnce()).asyncReadDataBytes();
     }
 
     // ==================== 3. Mock环境测试组 ====================

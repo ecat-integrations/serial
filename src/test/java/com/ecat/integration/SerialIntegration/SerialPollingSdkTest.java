@@ -285,16 +285,9 @@ public class SerialPollingSdkTest {
      */
     private static boolean awaitEvent(
             ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender,
-            java.util.function.Predicate<ch.qos.logback.classic.spi.ILoggingEvent> condition)
-            throws InterruptedException {
-        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(AWAIT_MS);
-        while (System.nanoTime() < deadlineNanos) {
-            if (snapshot(appender).stream().anyMatch(condition)) {
-                return true;
-            }
-            Thread.sleep(5L);   // 轮询步长：条件未命中时的再查间隔（非同步手段）
-        }
-        return snapshot(appender).stream().anyMatch(condition);
+            java.util.function.Predicate<ch.qos.logback.classic.spi.ILoggingEvent> condition) {
+        return Await.awaitCondition("日志事件命中",
+                () -> snapshot(appender).stream().anyMatch(condition), AWAIT_MS);
     }
 
     /**
@@ -430,17 +423,23 @@ public class SerialPollingSdkTest {
 
     /**
      * 幽灵 link DOWN 回归（bug-record-20260903-190000 A 群串扰根因的锁死）：cancel 不打断
-     * 在飞轮（PollingHandle 契约）——已取消链的在飞轮随后被事务级硬超时迟到结算，其
-     * settleRound <b>不得再翻转断连时间线</b>（markLinkDown 打「link DOWN」行）：本类
-     * logger 全实例共享，该行会污染相邻用例的 DOWN 计数（实锤串扰：DOWN(error: null)
-     * 冒入 consecutiveFailures 计数）；生产同害 = 设备主动 stop 后数秒冒幽灵断发行误导运维。
+     * 在飞轮（PollingHandle 契约）——已取消链的在飞轮随后迟到结算，其 settleRound
+     * <b>不得再翻转断连时间线</b>（markLinkDown 打「link DOWN」行）：本类 logger 全实例
+     * 共享，该行会污染相邻用例的 DOWN 计数（实锤串扰：DOWN(error: null) 冒入
+     * consecutiveFailures 计数）；生产同害 = 设备主动 stop 后数秒冒幽灵断发行误导运维。
      * 死链的迟到结算只保留 per-round ERROR 证据栈（失败轮本身照打，可 grep 定位根因）。
      *
      * <p>确定性同步：roundInFlight latch 保证 cancel 前置在飞；「结算落地」= 首条 per-round
      * ERROR 行（awaitEvent 条件轮询）+ onRound 回调 latch（回调点后于 markLinkDown——关闭
-     * 「ERROR 已见而 DOWN 行未打」的观测窗口，红态必红）；全程无固定 sleep 同步。
-     * 事务硬超时收窄为 3ms × 10 = 30ms：迟到结算形态在测内定案（默认 5s 回退窗会把结算
-     * 漏到 tearDown 之后，测不了本断言）。
+     * 「ERROR 已见而 DOWN 行未打」的观测窗口，红态必红）。
+     *
+     * <p>迟到结算由测试显式触发：悬轮 CF 由测试持有，cancel 返回后
+     * {@code completeExceptionally} 异常完成——与产品事务硬超时走同一条「CF 异常完成 →
+     * settleRound」结算路径。旧形态靠 30ms 真实硬超时（getTimeout 收窄 3ms × 10）让悬轮
+     * 结算并要求结算发生在 cancel 之后：并行负载下测试线程在 latch→cancel 之间被调度出
+     * &gt;30ms，硬超时先结算 = 活链真失败打 DOWN（产品行为正确），测试前提被破坏；
+     * 且改用默认超时则结算贴着 5s 回退窗落地（实测触发真看门狗强拆 + 假口重开噪声）。
+     * 测试触发零计时零竞态，source.getTimeout() 不收窄（默认值测内永不触发）。
      */
     @Test
     public void cancelledChainStragglerSettlementDoesNotFlipLinkState() throws Exception {
@@ -456,12 +455,12 @@ public class SerialPollingSdkTest {
         try {
             CountDownLatch roundInFlight = new CountDownLatch(1);
             CountDownLatch settled = new CountDownLatch(1);
-            when(source.getTimeout()).thenReturn(3);   // 事务硬超时 3ms × 10 = 30ms
+            CompletableFuture<Boolean> stragglerRound = new CompletableFuture<>();   // 悬轮：测试持有
 
             handle = SerialPolling.on(device, source)
                     .round(src -> {
                         roundInFlight.countDown();
-                        return new CompletableFuture<>();   // 永不完成：悬轮（cancel 后靠硬超时结算）
+                        return stragglerRound;   // 悬轮在飞（结算时机由测试控制）
                     })
                     .every(PERIOD_MS, TimeUnit.MILLISECONDS)
                     .onRound((result, ex) -> {
@@ -474,8 +473,10 @@ public class SerialPollingSdkTest {
             assertTrue("前置：悬轮必须在飞", roundInFlight.await(AWAIT_MS, TimeUnit.MILLISECONDS));
             handle.cancel();   // 链死；在飞轮按契约不被打断
             assertFalse("前置：cancel 后链不在调度态", handle.isRunning());
+            stragglerRound.completeExceptionally(
+                    new TimeoutException("late settlement"));   // 测试触发迟到结算（同硬超时结算路径）
 
-            assertTrue("迟到结算必须落地（per-round ERROR 照打：悬轮被事务硬超时异常完成）",
+            assertTrue("迟到结算必须落地（per-round ERROR 照打：悬轮异常完成）",
                     awaitEvent(appender, e -> e.getLevel() == ch.qos.logback.classic.Level.ERROR
                             && e.getFormattedMessage().contains("polling round failed")));
             assertTrue("结算回调必须发生（回调点后于 markLinkDown，DOWN 行若有必已入 appender）",
@@ -790,9 +791,18 @@ public class SerialPollingSdkTest {
         assertTrue("延迟首轮后轮询须在调度态", handle.isRunning());
     }
 
-    /** 默认（不配置 initialDelay）首轮立即发射：与全部存量设备仓行为一致的回归锁。 */
+    /**
+     * 默认（不配置 initialDelay）首轮立即发射：与全部存量设备仓行为一致的回归锁。
+     *
+     * <p>观察窗由本用例自备的大周期推导（周期 2000ms、窗 = 周期/2 = 1000ms），两侧各
+     * 2× 余量：「立即」侧正常路径毫秒级返回（await 一满足即返回，不加满窗）；「退化」侧
+     * 若 initialDelay 默认失效（首轮晚一个周期 = 2000ms），1000ms 窗必红。旧形态周期
+     * 150ms / 窗 200ms 抓不住「晚一周期」（150 &lt; 200）却被负载打红——窗既不准也不稳。
+     */
     @Test
     public void defaultInitialDelayFiresFirstRoundImmediately() throws Exception {
+        long periodMs = 2_000L;
+        long windowMs = periodMs / 2;   // 窗由周期推导：立即/晚一周期两侧各 2× 余量
         CountDownLatch firstRound = new CountDownLatch(1);
 
         handle = SerialPolling.on(device, source)
@@ -800,11 +810,11 @@ public class SerialPollingSdkTest {
                     firstRound.countDown();
                     return CompletableFuture.completedFuture(true);
                 })
-                .every(PERIOD_MS, TimeUnit.MILLISECONDS)
+                .every(periodMs, TimeUnit.MILLISECONDS)
                 .start();
 
-        assertTrue("默认首轮必须立即发射（initialDelay=0 回归锁，窗 200ms << 周期 150ms 的错拍形态）",
-                firstRound.await(200L, TimeUnit.MILLISECONDS));
+        assertTrue("默认首轮必须立即发射（initialDelay=0 回归锁；窗=周期/2，晚一周期必红）",
+                firstRound.await(windowMs, TimeUnit.MILLISECONDS));
     }
 
     /** initialDelay 构建契约（严格模式）：负值 / null unit 显式拒绝，非静默纠正。 */

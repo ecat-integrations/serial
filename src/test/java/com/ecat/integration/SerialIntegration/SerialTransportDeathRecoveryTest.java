@@ -8,10 +8,8 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import java.nio.file.Files;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.After;
 import org.junit.Test;
@@ -71,18 +69,12 @@ public class SerialTransportDeathRecoveryTest {
         port.transport().startReading(port::handleIncomingData);
         assertTrue("读线程必须已进入阻塞读", readEntered.await(5, TimeUnit.SECONDS));
 
-        AtomicReference<Throwable> failure = new AtomicReference<>();
         java.util.concurrent.CompletableFuture<Boolean> deadTransaction =
                 SerialTransactionStrategy.executeWithLambda(new SerialSource(port, "death-probe"), src -> {
                     java.util.concurrent.CompletableFuture<Boolean> never = new java.util.concurrent.CompletableFuture<>();
                     src.asyncSendData(new byte[]{0x01});
                     return never; // 模拟设备无应答，等传输死亡/硬超时收场
                 }, 10_000);
-        deadTransaction.whenComplete((res, ex) -> {
-            if (ex != null) {
-                failure.set(ex);
-            }
-        });
 
         // 传输死亡注入：阻塞读返 -1 → 死亡通知 → submitAbort 强拆在飞对话
         deathReleased.countDown();
@@ -91,18 +83,17 @@ public class SerialTransportDeathRecoveryTest {
             deadTransaction.get(10, TimeUnit.SECONDS);
             fail("在飞对话必须被传输死亡强拆（异常收场）");
         } catch (java.util.concurrent.ExecutionException expected) {
-            // 强拆路径：超时形态异常（abort 以 TimeoutException 完成）或写拒绝
+            // 异常直接从 ExecutionException 取：CF 完成时 cause 已随之定案，无观测竞态。
+            // 旧形态经 whenComplete 落 AtomicReference 再读——CF 依赖按注册倒序完成，
+            // get() 的唤醒（晚注册）先于 whenComplete（早注册）执行，读到 null = 假阴性
+            assertTrue("对话必须异常收场（强拆以异常完成，cause 非空）", expected.getCause() != null);
         }
-        assertTrue("对话必须异常收场", failure.get() != null);
-        // 收场后：排空（默认静默 150ms）→ IDLE
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (port.executor().state() != SerialPortExecutor.PortState.IDLE
-                || port.executor().hasInFlightConversation()) {
-            if (System.nanoTime() >= deadline) {
-                fail("死亡收场后口必须回到 IDLE，实际 " + port.executor().state());
-            }
-            Thread.sleep(10);
-        }
+        // 收场后：排空（默认静默 150ms）→ IDLE——条件等待，不猜固定时长
+        assertTrue("死亡收场后口必须回到 IDLE，实际 " + port.executor().state(),
+                Await.awaitCondition("口回 IDLE 且无在飞对话",
+                        () -> port.executor().state() == SerialPortExecutor.PortState.IDLE
+                                && !port.executor().hasInFlightConversation(),
+                        10_000));
         assertEquals("收场终态", SerialPortExecutor.PortState.IDLE, port.executor().state());
     }
 }
