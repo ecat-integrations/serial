@@ -66,6 +66,26 @@ public class SerialSourcePort {
     private final ReadSink readSink = this::handleIncomingData;
     private boolean isTestMode = false;
 
+    /**
+     * 推模型 RX 的读取模式（口级持久状态，跨 fd 生命周期存活）：
+     * {@link ReadMode#PUSH}=推模型读线程消费内核 RX（serial 设备 DataListener 路径）；
+     * {@link ReadMode#STREAM_EXCLUSIVE}=消费者直持 InputStream/OutputStream 独占读（Modbus RTU
+     * 经 modbus4j InputStreamListener 读），读线程必须不存在——否则两读者无仲裁抢字节，应答被
+     * 读线程吞进 DataListener 路径而直持方永远收不到（对端断线恢复后永久无法采集的根因）。
+     *
+     * <p>为什么是口级状态而非调用方传参：reopen 入口有四处（wedge recovery / drain-reopen /
+     * reconfigure-rebuild / 写前 auto-reopen），{@code openPortNow} 的 identity 仅是日志标识而非
+     * source，调用方无法也不该判断该不该起读线程——读取模式归口所有，reopen 不得违反它。
+     *
+     * <p>并发：{@link #pauseEventAdapter()}/{@link #resumeEventAdapter()} 由直持方在自己的
+     * 生命周期线程调用（不经执行者队列），reopen 在口执行线程——volatile 保证可见性即可：
+     * 两方向竞速都收敛到正确终态（reopen 刚起线程后 pause 到达 → stopReading 停掉它；
+     * reopen 读到独占不起线程 → 随后 resume 起线程），无需加锁。
+     */
+    enum ReadMode { PUSH, STREAM_EXCLUSIVE }
+
+    private volatile ReadMode readMode = ReadMode.PUSH;
+
     // Connected SerialSource instances
     private final List<SerialSource> connectedSources = new CopyOnWriteArrayList<>();
 
@@ -416,7 +436,8 @@ public class SerialSourcePort {
      * 打开端口（口执行线程调用；终态拒绝）：物理参数全量设置 + 半阻塞读超时模式 + 打开后
      * RX 清洗 + 启动推模型读线程（数据到达才唤醒，空闲睡在内核 poll）。物理段经传输缝
      * （{@link JSerialCommTransport}）。读线程生命周期 = fd 生命周期：每次成功打开 respawn
-     * 恰一条读线程，随 closeFd 自退；测试模式不挂（mock 口无真实 fd，数据经测试直接注入）。
+     * 恰一条读线程，随 closeFd 自退——但受 {@link #readMode} 约束：直持流独占期间 reopen
+     * 不起读线程（[RX-SKIPPED]，直到 resume）；测试模式不挂（mock 口无真实 fd，数据经测试直接注入）。
      */
     void openPortNow(String identity) {
         if (executor.state() == SerialPortExecutor.PortState.CLOSED) {
@@ -436,13 +457,24 @@ public class SerialSourcePort {
         // 重开后 RX 清洗（F-43 清洗②）：清内核残留 + 应用层缓冲，重开后首读零旧字节
         drainAndClearReceiveBuffer("port-open");
 
-        if (!isTestMode) {
-            transport.startReading(readSink);
-            log.info("[OPENED] port={}, identity={}, {}",
-                    serialInfo.portName, identity, serialInfo.settingsDescription());
-        } else {
+        if (isTestMode) {
             log.info("[OPENED] port={}, identity={}, test mode", serialInfo.portName, identity);
+        } else if (shouldStartRx()) {
+            transport.startReading(readSink);
+            log.info("[OPENED] port={}, identity={}, {}, readMode={}",
+                    serialInfo.portName, identity, serialInfo.settingsDescription(), readMode);
+        } else {
+            log.info("[OPENED] port={}, identity={}, {}, readMode={}, [RX-SKIPPED] 直持流独占中，不起读线程",
+                    serialInfo.portName, identity, serialInfo.settingsDescription(), readMode);
         }
+    }
+
+    /**
+     * reopen 后是否该拉起推模型读线程——{@link #readMode} 的唯一决策点（与 test.mode 解耦，
+     * 决策可单测；副作用在 {@link #openPortNow}）。
+     */
+    boolean shouldStartRx() {
+        return readMode == ReadMode.PUSH;
     }
 
     /**
@@ -717,17 +749,24 @@ public class SerialSourcePort {
      * 自退，此后到达字节滞留内核缓冲留给直接流消费。应用场景：Modbus 直持
      * InputStream/OutputStream 期间避免读线程与其竞争数据（旧事件适配器 pause 语义的
      * 推模型平移，方法名保留——SerialSource 公共 API，Modbus 侧消费方零改动）。
+     *
+     * <p>契约：声明为<b>口级持久状态</b>——pause 后任何 reopen（含 wedge recovery 的
+     * close+reopen）都不会重新拉起读线程，直到 {@link #resumeEventAdapter()}。调用方不必
+     * 在 reopen 后重新 pause。
      */
     void pauseEventAdapter() {
+        readMode = ReadMode.STREAM_EXCLUSIVE;   // 先置模式再停线程：reopen 入口读模式即受约束
         transport.stopReading();
         log.info("[RX-PAUSED] port={}", getPortName());
     }
 
     /**
-     * 恢复端口读取（{@link #pauseEventAdapter()} 的逆操作）：respawn 恰一条读线程
+     * 恢复端口读取（{@link #pauseEventAdapter()} 的逆操作）：清独占标志并 respawn 恰一条读线程
      * （幂等），pause 期间滞留内核缓冲的字节随后续读取进既有管线。
+     * 契约：与 pause 成对——直持方销毁时必须调用，否则口此后永不拉起读线程。
      */
     void resumeEventAdapter() {
+        readMode = ReadMode.PUSH;
         transport.startReading(readSink);
         log.info("[RX-RESUMED] port={}", getPortName());
     }

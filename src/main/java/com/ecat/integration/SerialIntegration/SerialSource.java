@@ -351,6 +351,8 @@ public class SerialSource {
     /**
      * 暂停事件适配器，阻止其从串口读取数据。
      * Modbus 等需要直接 InputStream/OutputStream 访问串口时调用。
+     * 契约：口级持久状态——pause 后任何 reopen（含 wedge recovery 的 close+reopen）都不会
+     * 重新拉起读线程，直到 resume；调用方不必在 reopen 后重新 pause。
      */
     public void pauseEventAdapter() {
         sourcePort.pauseEventAdapter();
@@ -358,7 +360,7 @@ public class SerialSource {
 
     /**
      * 恢复事件适配器，重新注册到串口。
-     * Modbus 释放直接串口访问后调用。
+     * Modbus 释放直接串口访问后调用（与 pause 成对，缺调则口此后永不拉起读线程）。
      */
     public void resumeEventAdapter() {
         sourcePort.resumeEventAdapter();
