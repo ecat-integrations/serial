@@ -26,6 +26,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -63,6 +64,9 @@ public class SerialCommConfigSchemaTest {
         IntegrationCoordinateHelper.clearCache();
         I18nHelper.clearCache();
         SerialCommConfigSchema.clearTestPortSupplier();
+        // 复位 union 枚举 seam 并清 TTL 缓存：防止用例内注入的空/伪源与本用例缓存
+        // 泄漏到后续测试类（无口用例会旁路 testPortSupplier 直注 union seam）
+        SerialCommConfigSchema.resetEnumerationSeams();
     }
 
     // ========== Schema 定义测试 ==========
@@ -450,6 +454,25 @@ public class SerialCommConfigSchemaTest {
             "0", findField(fields, "flow_control").getDefaultValue());
         assertEquals("默认超时应为 500",
             Double.valueOf(500), findField(fields, "timeout").getDefaultValue());
+        // serial_port 默认值必须落在自己的选项集内（选项键恒为裸名，setUp 注入 ttyUSB0/ttyUSB1）
+        assertEquals("默认串口应为扫描到的第一个真实口（裸名，与选项集同口径）",
+            "ttyUSB0", findField(fields, "serial_port").getDefaultValue());
+    }
+
+    @Test
+    public void testDefaultConstructor_NoPortsAvailable_serialPortDefaultsToEmpty() {
+        // 无口环境（两源皆空，沿 union 测试的 seam 注入）：默认值只能是空串——
+        // 默认值必须落在选项集内，而此时选项集仅剩「无串口信息」空键占位项
+        SerialCommConfigSchema.clearTestPortSupplier();
+        SerialCommConfigSchema.resetEnumerationSeams();
+        SerialCommConfigSchema.apiPortOptionsSupplier = () -> new LinkedHashMap<>();
+        SerialCommConfigSchema.devNodeScanSupplier = () -> new LinkedHashMap<>();
+        SerialCommConfigSchema.windowsDetector = () -> false;
+
+        ConfigSchema schema = new SerialCommConfigSchema().createSchema();
+
+        assertEquals("无口时 serial_port 默认值应为空串",
+            "", findField(schema.getFields(), "serial_port").getDefaultValue());
     }
 
     // ========== Builder 自定义默认值测试 ==========

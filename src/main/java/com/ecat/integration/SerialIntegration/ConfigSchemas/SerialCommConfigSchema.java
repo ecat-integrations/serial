@@ -159,11 +159,30 @@ public class SerialCommConfigSchema implements ConfigSchemaProvider {
         return "config_schemas.serial_comm";
     }
 
+    /**
+     * serial_port 默认值：扫描到的第一个真实串口（自然序，跳过空键占位头），无口时为空串。
+     * <p>
+     * 为什么不用写死路径：本字段的选项键恒为裸名（Linux 为 ttyUSB0 等，Windows 为 COMx），
+     * 默认值必须落在选项集内才能通过动态枚举校验并正确回显——写死 {@code /dev/ttyUSB0}
+     * 永远不在选项集里，还向下游集成传递了「值要带 /dev/」的错误口径（Windows 上把
+     * COM27 拼成打不开的 /dev/COM27 即源于此）。
+     */
+    private static String firstScannedPortDefault() {
+        for (String key : getAvailablePorts().keySet()) {
+            if (!key.isEmpty()) {
+                return key;
+            }
+        }
+        return "";
+    }
+
     @Override
     public ConfigSchema createSchema() {
         ConfigSchema schema = new TransportProfileEnforcingSchema()
-            // 串口选择
-            .addField(new DynamicEnumConfigItem("serial_port", true, "/dev/ttyUSB0",
+            // 串口选择。契约：serial_port 值原样透传给 jSerialComm——Linux 对裸名自动补
+            // /dev/、全路径原样保留；Windows 为 COMx。调用方不得自行拼接前缀；默认值
+            // 必须落在选项集内，故取扫描到的第一个真实口（见 firstScannedPortDefault）
+            .addField(new DynamicEnumConfigItem("serial_port", true, firstScannedPortDefault(),
                     SerialCommConfigSchema::getAvailablePorts)
                 .displayName("串口"))
             // 波特率
