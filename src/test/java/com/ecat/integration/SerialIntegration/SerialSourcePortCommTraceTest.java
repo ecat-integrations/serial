@@ -47,6 +47,11 @@ public class SerialSourcePortCommTraceTest {
         return new SerialSourcePort(new SerialInfo(TEST_PORT, 9600, 8, 1, 0), 1, null);
     }
 
+    private static int rxCount(long since) {
+        return CommTraceBuffer.instance().query(
+                new CommTraceFilter(CommTraceTransport.SERIAL, TEST_PORT, null, null, null), 10, since).size();
+    }
+
     @Test
     public void incomingDataCapturedAsRxFrame() throws Exception {
         SerialSourcePort port = newPort();
@@ -54,8 +59,10 @@ public class SerialSourcePortCommTraceTest {
         long since = CommTraceBuffer.instance().latestSeq();
 
         port.handleIncomingData(frame, frame.length);
-        // RX 已事件化到口执行线程：屏障确认事件已处理再断言（禁 sleep 猜测）
+        // RX 已事件化到口执行线程：屏障确认字节事件已处理（禁 sleep 猜测）
         port.executor().awaitEventLoopForTest();
+        // RX 迹按帧聚合：静默帧间隔（9600 8N1=4ms）到期冲出恰一条——事件已发生判据驱动冲出
+        Await.awaitTrue("RX 迹聚合帧已冲出（静默到期）", () -> rxCount(since) >= 1, 5000);
 
         List<CommTraceEvent> events = CommTraceBuffer.instance().query(
                 new CommTraceFilter(CommTraceTransport.SERIAL, TEST_PORT, null, null, null), 10, since);

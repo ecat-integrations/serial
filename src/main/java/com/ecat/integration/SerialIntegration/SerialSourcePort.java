@@ -76,15 +76,15 @@ public class SerialSourcePort {
      * <p>为什么是口级状态而非调用方传参：reopen 入口有四处（wedge recovery / drain-reopen /
      * reconfigure-rebuild / 写前 auto-reopen），{@code openPortNow} 的 identity 仅是日志标识而非
      * source，调用方无法也不该判断该不该起读线程——读取模式归口所有，reopen 不得违反它。
+     * 初值=注册声明（{@link SerialInfo#readMode}）：声明在注册信息里而非事后叫停——开口即
+     * 独占，读线程从头不存在（{@link ReadMode#STREAM_EXCLUSIVE} 口 pause/resume 均无操作）。
      *
      * <p>并发：{@link #pauseEventAdapter()}/{@link #resumeEventAdapter()} 由直持方在自己的
      * 生命周期线程调用（不经执行者队列），reopen 在口执行线程——volatile 保证可见性即可：
      * 两方向竞速都收敛到正确终态（reopen 刚起线程后 pause 到达 → stopReading 停掉它；
      * reopen 读到独占不起线程 → 随后 resume 起线程），无需加锁。
      */
-    enum ReadMode { PUSH, STREAM_EXCLUSIVE }
-
-    private volatile ReadMode readMode = ReadMode.PUSH;
+    private volatile ReadMode readMode;
 
     // Connected SerialSource instances
     private final List<SerialSource> connectedSources = new CopyOnWriteArrayList<>();
@@ -94,6 +94,7 @@ public class SerialSourcePort {
      */
     SerialSourcePort(SerialInfo serialInfo, int maxWaiters, SerialIntegration integration) {
         this.serialInfo = serialInfo;
+        this.readMode = serialInfo.readMode;   // 注册声明什么模式就是什么模式（开口即独占）
         this.integration = integration;
         this.executor = new SerialPortExecutor(this, serialInfo.portName, maxWaiters);
         this.transport = createTransport(serialInfo);
@@ -755,6 +756,9 @@ public class SerialSourcePort {
      * 在 reopen 后重新 pause。
      */
     void pauseEventAdapter() {
+        if (serialInfo.readMode == ReadMode.STREAM_EXCLUSIVE) {
+            return;   // 注册即独占：无读线程可停；直持方 open() 的调用是幂等保险
+        }
         readMode = ReadMode.STREAM_EXCLUSIVE;   // 先置模式再停线程：reopen 入口读模式即受约束
         transport.stopReading();
         log.info("[RX-PAUSED] port={}", getPortName());
@@ -766,6 +770,9 @@ public class SerialSourcePort {
      * 契约：与 pause 成对——直持方销毁时必须调用，否则口此后永不拉起读线程。
      */
     void resumeEventAdapter() {
+        if (serialInfo.readMode == ReadMode.STREAM_EXCLUSIVE) {
+            return;   // 注册即独占：口的模式由声明决定，不被直持方生命周期改写，不起读线程
+        }
         readMode = ReadMode.PUSH;
         transport.startReading(readSink);
         log.info("[RX-RESUMED] port={}", getPortName());

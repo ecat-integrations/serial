@@ -1,5 +1,6 @@
 package com.ecat.integration.SerialIntegration;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -16,12 +17,15 @@ import java.util.function.Function;
 
 import org.slf4j.MDC;
 
+import com.ecat.core.CommTrace.CommTraceEvent;
 import com.ecat.core.CommTrace.ResourceOwner;
 import com.ecat.core.Task.NamedThreadFactory;
 import com.ecat.core.Utils.Log;
 import com.ecat.core.Utils.LogFactory;
+import com.ecat.integration.SerialIntegration.ConfigSchemas.BaudRate;
 import com.ecat.integration.SerialIntegration.Listener.SerialDataListener;
 import com.ecat.integration.SerialIntegration.SendReadStrategy.SerialTimeoutScheduler;
+import com.fazecast.jSerialComm.SerialPort;
 
 /**
  * 每口一个的串行执行者（serial IO 最小模型 §3.1-§3.6）：单守护线程事件循环，替代旧
@@ -204,6 +208,10 @@ final class SerialPortExecutor {
     private static final class DrainCapElapsed extends PortEvent {
     }
 
+    /** RX 迹静默到期（定时器只入队，不做事——与 DrainSilenceElapsed 同形）。 */
+    private static final class RxTraceSilenceElapsed extends PortEvent {
+    }
+
     /** 新 session 注册（端口重开检查）。 */
     private static final class SessionRegistered extends PortEvent {
         final String identity;
@@ -306,10 +314,22 @@ final class SerialPortExecutor {
     private String pendingRecoverReason;
     private ScheduledFuture<?> drainSilenceTimer;
     private ScheduledFuture<?> drainCapTimer;
+
+    // ==================== RX 迹聚合（按帧记一条） ====================
+
+    /** 未冲出的 RX 迹字节。口执行线程私有（与排空计时器同一单写者模型，无锁）。 */
+    private final ByteArrayOutputStream rxTracePending = new ByteArrayOutputStream();
+    /** 聚合帧归属：取首字节的在飞对话 owner，同帧同主。 */
+    private ResourceOwner rxTraceOwner;
+    /** 静默冲出定时器；非 null 表示有未冲出字节。 */
+    private ScheduledFuture<?> rxTraceSilenceTimer;
+    /** 本口帧间隔阈值（构造期按串口参数定，口存续期不变）。 */
+    private final long rxTraceGapMs;
     SerialPortExecutor(SerialSourcePort port, String portName, int queueCapacity) {
         this.port = port;
         this.portName = portName;
         this.queueCapacity = queueCapacity;
+        this.rxTraceGapMs = rxTraceGapMs(port.serialInfo);
     }
 
     // ==================== 提交面（调用线程；准入小同步块） ====================
@@ -697,6 +717,8 @@ final class SerialPortExecutor {
                 log.warn("[CONV] port={}, 排空静默未确认（流式回灌?），达上限强制开下一场", portName);
                 exitDrain("cap-forced");
             }
+        } else if (event instanceof RxTraceSilenceElapsed) {
+            flushRxTrace("silence");
         } else if (event instanceof SessionRegistered) {
             SessionRegistered registered = (SessionRegistered) event;
             if (state != PortState.CLOSED) {
@@ -898,6 +920,7 @@ final class SerialPortExecutor {
      * 掉带重连链的连接（两套重连互毁）不重开，看门狗显式强拆后的重建由写前自动重开承接。
      */
     private void enterDrain(boolean reopenRequested, Conversation finished) {
+        flushRxTrace("drain-enter");   // 异常收场：被掐对话的半截应答如实留痕成一条，再进排空丢弃
         boolean reopen = reopenRequested && port.reopensFdOnAbnormalDrain();
         if (reopen) {
             state = PortState.RECOVERING;
@@ -951,10 +974,9 @@ final class SerialPortExecutor {
             rescheduleDrainSilence();
             return;
         }
-        // 帧事件：权威归属=当前对话 owner（无对话为 null，落既有回填/如实语义）
-        port.traceRx(data, length, currentOwner());
-        port.appendReceiveBuffer(data, length);
+        port.appendReceiveBuffer(data, length);            // 数据面不变、不延迟
         port.notifySources(data, length);
+        accumulateRxTrace(data, length, currentOwner());   // 迹面聚合：静默/TX 边界/收场/尺寸上限冲出一条
     }
 
     /** 排空中新字节到达 = 线路尚不静默：重置静默计时（总上限计时器不动）。 */
@@ -966,6 +988,73 @@ final class SerialPortExecutor {
         } catch (RuntimeException scheduleEx) {
             log.warn("[CONV] port={}, 排空静默重挂失败（上限计时器兜底）: {}", portName, scheduleEx.getMessage());
         }
+    }
+
+    // ==================== RX 迹聚合（按帧记一条） ====================
+
+    /**
+     * 帧间隔阈值：3.5 个字符时间（Modbus RTU 的帧间静默口径，也是 RS-485 请求/应答类协议
+     * 的通用分界），按本口波特率/数据位/停止位/校验位折算；&gt;19200 按 Modbus 规范固定
+     * 1.75ms（取 2ms）。应用场景：真机字节按波特率逐个到达（9600 下约 1ms 一个），帧内
+     * 任何间隔都小于它，帧间（设备处理+轮询间隔）远大于它，因此按它切分恰好一帧一条；
+     * 逐读块记迹会把一帧拆成逐字节记录——一字符一行不可读，且 2000 帧迹环几十秒即被
+     * 逐出，排障现场恰好丢最需要的前文。波特率缺省取串口表单预填值
+     * {@link BaudRate#BAUD_9600}（既有来源）。
+     */
+    static long rxTraceGapMs(SerialInfo info) {
+        if (info.baudrate != null && info.baudrate > 19200) {
+            return 2;                                 // 1.75ms 向上取整到调度器毫秒粒度
+        }
+        int baud = info.baudrate != null && info.baudrate > 0
+                ? info.baudrate : Integer.parseInt(BaudRate.BAUD_9600.getValue());
+        int dataBits = info.dataBits != null ? info.dataBits : 8;
+        int stopBits = info.stopBits != null ? info.stopBits : 1;
+        int parityBits = info.parity != null && info.parity != SerialPort.NO_PARITY ? 1 : 0;
+        double charTimeMs = (1 + dataBits + stopBits + parityBits) * 1000.0 / baud;
+        return Math.max(2, (long) Math.ceil(3.5 * charTimeMs));   // 9600 8N1 → 4ms
+    }
+
+    /**
+     * 迹面聚合（数据面照旧立即投递，只有记账这一步先进缓冲）：RX 字节进未冲出缓冲，
+     * 攒到载荷上限立即冲出一条，否则静默计时重挂——静默/TX 边界/收场/尺寸上限任一条件
+     * 到来时整帧冲出为恰一条 RX 迹事件。归属取首字节时刻的在飞对话 owner（同帧同主）。
+     */
+    private void accumulateRxTrace(byte[] data, int length, ResourceOwner owner) {
+        if (length <= 0) {
+            return;
+        }
+        if (rxTracePending.size() == 0) {
+            rxTraceOwner = owner;
+        }
+        rxTracePending.write(data, 0, length);
+        if (rxTracePending.size() >= CommTraceEvent.MAX_PAYLOAD_BYTES) {
+            flushRxTrace("size-cap");                 // 单帧迹上限=迹事件载荷截断常量
+            return;
+        }
+        armRxTraceSilence();
+    }
+
+    private void armRxTraceSilence() {
+        cancel(rxTraceSilenceTimer);
+        try {
+            rxTraceSilenceTimer = SerialTimeoutScheduler.schedule(
+                    () -> events.add(new RxTraceSilenceElapsed()), rxTraceGapMs, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException scheduleEx) {
+            flushRxTrace("timer-rejected");           // 提交被拒不静默积压（与排空计时同纪律）
+        }
+    }
+
+    /** 冲出一条聚合 RX 帧（口执行线程调用；无未冲出字节时无操作）。 */
+    private void flushRxTrace(String why) {
+        cancel(rxTraceSilenceTimer);
+        rxTraceSilenceTimer = null;
+        if (rxTracePending.size() == 0) {
+            return;
+        }
+        byte[] frame = rxTracePending.toByteArray();
+        rxTracePending.reset();
+        log.debug("[TRACE] port={}, RX 迹冲出 {} B（{}）", portName, frame.length, why);
+        port.traceRx(frame, frame.length, rxTraceOwner);
     }
 
     // ==================== HELD 收尾 ====================
@@ -1060,6 +1149,7 @@ final class SerialPortExecutor {
         } else {
             port.clearReceiveBuffer();
         }
+        flushRxTrace("tx-boundary");   // TX 边界=请求/应答分界：RX 迹在此收口成一条（写前冲出）
         int written = port.transport().write(bytes, bytes.length);
         Conversation conv = current;
         if (written >= 0) {
@@ -1080,6 +1170,7 @@ final class SerialPortExecutor {
     // ==================== 关闭语义（§3.4） ====================
 
     private void handleRetire() {
+        flushRxTrace("retire");   // 退役收口：未冲出 RX 迹以一条落地（终态 CLOSED 后无人再冲）
         log.warn("[CONV] port={}, 退役（最后一份 source 已注销）：终态 CLOSED，未开始对话全部取消，"
                 + "在飞对话跑到自然结束", portName);
         state = PortState.CLOSED;

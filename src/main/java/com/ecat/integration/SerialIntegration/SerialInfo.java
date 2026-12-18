@@ -38,6 +38,8 @@ public class SerialInfo {
     // 恒非 null；settingsMatch 不比较本块（TCP 档物理身份只由 host/port 构成，重连参数
     // 变更经 reconfigure 不触发端口重建——与 timeout-only 既有口径一致）
     TcpConfig tcpConfig;
+    /** 注册时声明的读模式。声明在注册信息里而非事后叫停——开口即独占，读线程从头不存在。 */
+    ReadMode readMode = ReadMode.PUSH;
 
     public SerialInfo(String portName, Integer baudrate, Integer dataBits, Integer stopBits, Integer parity) {
         this(portName, baudrate, dataBits, stopBits, parity, 0);
@@ -55,6 +57,14 @@ public class SerialInfo {
         this.parity = parity;
         this.flowControl = flowControl;
         this.timeout = timeout;
+    }
+
+    /**
+     * 链式设置读模式声明，紧跟构造函数使用；配置在构造期定型，不提供运行期改模式的方法。
+     */
+    public SerialInfo readMode(ReadMode mode) {
+        this.readMode = Objects.requireNonNull(mode, "readMode");
+        return this;
     }
 
     /**

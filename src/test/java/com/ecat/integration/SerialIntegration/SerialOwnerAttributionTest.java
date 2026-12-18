@@ -105,8 +105,11 @@ public class SerialOwnerAttributionTest {
         assertNotNull(key);
         byte[] frame = new byte[]{0x01, 0x03, 0x02, 0x12, 0x34};
         port.handleIncomingData(frame, frame.length);
-        // RX 已事件化到口执行线程：屏障确认帧捕获已发生（归属=在飞对话 owner）
+        // RX 已事件化到口执行线程：屏障确认字节事件已处理
         port.executor().awaitEventLoopForTest();
+        // RX 迹按帧聚合：静默到期冲出一条——归属已在首字节时刻钉定为在飞对话 owner，
+        // 以事件已发生判据驱动冲出（不 sleep）
+        Await.awaitTrue("RX 迹聚合帧已冲出（静默到期）", () -> !queryRx("ATTR-RX-PORT", since).isEmpty(), 5000);
         source.release(key);
 
         List<CommTraceEvent> events = queryRx("ATTR-RX-PORT", since);
@@ -209,6 +212,7 @@ public class SerialOwnerAttributionTest {
         AtomicInteger unexpected = new AtomicInteger();
         for (int t = 0; t < ports; t++) {
             final int idx = t;
+            final String portName = "ATTR-CONC-PORT-" + idx;
             pool.execute(() -> {
                 try {
                     SerialSource source = portObjects[idx].getConnectedSources().get(0);
@@ -219,8 +223,10 @@ public class SerialOwnerAttributionTest {
                     assertTrue(source.asyncSendData(new byte[]{(byte) idx}).get(10, TimeUnit.SECONDS));
                     byte[] frame = new byte[]{(byte) idx, 0x03};
                     portObjects[idx].handleIncomingData(frame, frame.length);
-                    // RX 已事件化到口执行线程：屏障确认捕获发生在 HELD 持有窗内（归属=在飞对话 owner）
+                    // RX 已事件化到口执行线程：屏障确认字节事件处理（捕获点在 HELD 持有窗内）
                     portObjects[idx].executor().awaitEventLoopForTest();
+                    // RX 迹按帧聚合：等静默冲出（归属已在首字节时刻钉定）再释放
+                    Await.awaitTrue("RX 迹聚合帧已冲出", () -> !queryRx(portName, since).isEmpty(), 5000);
                     source.release(key);
                 } catch (Throwable e) {
                     unexpected.incrementAndGet();
